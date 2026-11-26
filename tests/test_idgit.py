@@ -86,10 +86,69 @@ class IdgitTests(unittest.TestCase):
                 self.assertEqual(rc_bad, 2)
 
     def test_collect_git_context_skips_sensitive_untracked_previews(self) -> None:
-        ctx = idgit.collect_git_context()
-        self.assertIn("Inside Git repository: true", ctx)
-        self.assertIn("README.md", ctx)
-        self.assertNotIn("AQ.Ab8RN6", ctx)
+        import subprocess
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            subprocess.run(["git", "init", "-b", "main"], cwd=tmpdir, check=True, capture_output=True)
+            (Path(tmpdir) / "notes.txt").write_text("hello from notes\n", encoding="utf-8")
+            (Path(tmpdir) / ".env.local").write_text("SUPER_SECRET_VAL=xyz987\n", encoding="utf-8")
+            old_cwd = os.getcwd()
+            try:
+                os.chdir(tmpdir)
+                ctx = idgit.collect_git_context()
+            finally:
+                os.chdir(old_cwd)
+            self.assertIn("Inside Git repository: true", ctx)
+            self.assertIn("hello from notes", ctx)
+            self.assertNotIn("xyz987", ctx)
+
+    def test_rejects_non_git_input_with_exact_message(self) -> None:
+        import io
+
+        fake_plan = {
+            "can_address_with_git": False,
+            "commands": [],
+            "explanation": "A pug is a breed of dog.",
+            "destructive": False,
+            "warning": "",
+        }
+        for flag in ([], ["-y"], ["-p"]):
+            stdout_buf = io.StringIO()
+            stderr_buf = io.StringIO()
+            # Simulate TTY for -p case when checking terminal output
+            if flag == ["-p"]:
+                stdout_buf.isatty = lambda: True  # type: ignore[attr-defined]
+            with (
+                mock.patch.object(idgit, "call_gemini", return_value=fake_plan),
+                mock.patch("sys.stdout", stdout_buf),
+                mock.patch("sys.stderr", stderr_buf),
+            ):
+                rc = idgit.main([*flag, "What", "is", "a", "pug"])
+            self.assertEqual(rc, 1)
+            self.assertEqual(stdout_buf.getvalue(), "Cannot be addressed with Git commands.\n")
+            self.assertEqual(stderr_buf.getvalue(), "")
+
+    def test_rejects_non_git_input_to_stderr_when_print_piped(self) -> None:
+        import io
+
+        fake_plan = {
+            "can_address_with_git": False,
+            "commands": [],
+            "explanation": "Cannot be addressed with Git commands.",
+            "destructive": False,
+            "warning": "",
+        }
+        stdout_buf = io.StringIO()  # isatty() is False by default on StringIO
+        stderr_buf = io.StringIO()
+        with (
+            mock.patch.object(idgit, "call_gemini", return_value=fake_plan),
+            mock.patch("sys.stdout", stdout_buf),
+            mock.patch("sys.stderr", stderr_buf),
+        ):
+            rc = idgit.main(["-p", "What is a pug"])
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout_buf.getvalue(), "")
+        self.assertEqual(stderr_buf.getvalue(), "Cannot be addressed with Git commands.\n")
 
 
 if __name__ == "__main__":

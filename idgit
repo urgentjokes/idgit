@@ -23,6 +23,7 @@ VERSION = "1.0.0"
 DEFAULT_MODEL = "gemini-3.8-flash"
 VALID_MODES = ("confirm", "print", "execute")
 DEFAULT_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+REJECTION_MESSAGE = "Cannot be addressed with Git commands."
 
 DESTRUCTIVE_PATTERNS = [
     re.compile(r"\bgit\s+reset\s+.*--hard\b"),
@@ -49,12 +50,19 @@ Rules:
 3. Safety:
    - Set `destructive` to `true` and provide a clear `warning` whenever any command can discard uncommitted changes, rewrite commit history, force-push, or delete branches/tags/stashes (e.g., `reset --hard`, `clean -f`, `push --force`, `push --force-with-lease`, `branch -D`, `restore` working tree files, `checkout --`, `stash drop/clear`, `rebase`).
    - Prefer `--force-with-lease` over `--force` unless the user explicitly asked for `--force`.
-4. If the user's request is unrelated to Git or cannot be expressed with `git` commands, return `"commands": []` and explain why in `"explanation"`.
+4. Strict Git-Only Scope:
+   - If the user's input is unrelated to Git or cannot be addressed with `git` commands (for example: general trivia or definitions like "What is a pug", casual conversation, general coding/math questions, or non-Git system/CLI tasks like npm, docker, curl, ls, etc.), you MUST reject it by setting `can_address_with_git` to `false`, `commands` to `[]`, `explanation` to `"Cannot be addressed with Git commands."`, `destructive` to `false`, and `warning` to `""`.
+   - Never answer non-Git questions or add commentary explaining why the topic is unrelated to Git.
+   - Set `can_address_with_git` to `true` ONLY when the input is a genuine Git action or repository query that can be addressed with `git` commands (such as committing, branching, viewing log/status/blame/diff, rebasing, stashing, etc.).
 """
 
 RESPONSE_SCHEMA: dict[str, Any] = {
     "type": "OBJECT",
     "properties": {
+        "can_address_with_git": {
+            "type": "BOOLEAN",
+            "description": "True ONLY if the user's input is related to Git and can be addressed with git commands; false otherwise.",
+        },
         "commands": {
             "type": "ARRAY",
             "items": {"type": "STRING"},
@@ -73,7 +81,7 @@ RESPONSE_SCHEMA: dict[str, Any] = {
             "description": "Short warning message if destructive or if repo state needs attention, else empty string.",
         },
     },
-    "required": ["commands", "explanation", "destructive", "warning"],
+    "required": ["can_address_with_git", "commands", "explanation", "destructive", "warning"],
 }
 
 
@@ -471,7 +479,9 @@ def call_gemini(
         raise RuntimeError(f"Failed to parse JSON from Gemini response: {text_parts[-1][:300]}") from exc
 
     commands = [str(c).strip() for c in parsed.get("commands", []) if str(c).strip()]
+    can_address = bool(parsed.get("can_address_with_git", bool(commands)))
     return {
+        "can_address_with_git": can_address,
         "commands": commands,
         "explanation": str(parsed.get("explanation", "")).strip(),
         "destructive": bool(parsed.get("destructive", False)),
@@ -810,16 +820,25 @@ def main(argv: list[str] | None = None) -> int:
         print(f"{err_style.red}✖ {exc}{err_style.reset}", file=sys.stderr)
         return 1
 
+    mode = parsed["mode"]
     commands: list[str] = plan["commands"]
     explanation: str = plan["explanation"]
     warning: str = plan["warning"]
     destructive: bool = plan["destructive"] or any(is_destructive_command(c) for c in commands)
 
+    if not plan.get("can_address_with_git", True):
+        reject_stream = sys.stderr if (mode == "print" and not sys.stdout.isatty()) else sys.stdout
+        print(REJECTION_MESSAGE, file=reject_stream)
+        return 1
+
     if not commands:
-        if explanation:
-            print(f"{err_style.yellow}ℹ {explanation}{err_style.reset}", file=sys.stderr)
         if warning:
             print(f"{err_style.yellow}⚠ {warning}{err_style.reset}", file=sys.stderr)
+        elif explanation and explanation != REJECTION_MESSAGE:
+            print(f"{err_style.yellow}ℹ {explanation}{err_style.reset}", file=sys.stderr)
+        else:
+            reject_stream = sys.stderr if (mode == "print" and not sys.stdout.isatty()) else sys.stdout
+            print(REJECTION_MESSAGE, file=reject_stream)
         return 1
 
     # Validate generated commands upfront
@@ -829,8 +848,6 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         print(f"{err_style.red}✖ Safety check failed: {exc}{err_style.reset}", file=sys.stderr)
         return 1
-
-    mode = parsed["mode"]
 
     # Mode 2: Print only
     if mode == "print":
