@@ -99,8 +99,8 @@ Configuration precedence (highest to lowest):
 Zero third-party dependencies — requires only **Python 3.9+** and `git`.
 
 ```bash
-chmod +x <filepath>/idgit/idgit
-ln -sf <filepath>/idgit/idgit ~/.local/bin/idgit
+chmod +x .../idgit/idgit
+ln -sf .../idgit/idgit ~/.local/bin/idgit
 ```
 
 ## Running Tests
