@@ -1,0 +1,931 @@
+#!/usr/bin/env python3
+"""idgit — Generate and run Git commands from plain English using Gemini AI."""
+
+from __future__ import annotations
+
+import itertools
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+VERSION = "1.0.0"
+DEFAULT_MODEL = "gemini-3.8-flash"
+VALID_MODES = ("confirm", "print", "execute")
+DEFAULT_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+
+DESTRUCTIVE_PATTERNS = [
+    re.compile(r"\bgit\s+reset\s+.*--hard\b"),
+    re.compile(r"\bgit\s+push\s+.*(--force\b|--force-with-lease\b|-f\b|\+[a-zA-Z0-9_./-]+)"),
+    re.compile(r"\bgit\s+clean\s+.*-[a-zA-Z]*f"),
+    re.compile(r"\bgit\s+branch\s+.*-D\b"),
+    re.compile(r"\bgit\s+checkout\s+(--\s+|\.\s*$|-f\b|--force\b)"),
+    re.compile(r"\bgit\s+restore\s+(?!--staged\b)"),
+    re.compile(r"\bgit\s+stash\s+(drop|clear)\b"),
+    re.compile(r"\bgit\s+(rebase|filter-branch|update-ref)\b"),
+    re.compile(r"\bgit\s+tag\s+.*-d\b"),
+]
+
+SYSTEM_INSTRUCTION = """You are idgit, an expert Git CLI assistant that translates plain-English requests into accurate, idiomatic git commands.
+
+Rules:
+1. Return ONLY valid `git` commands in the `commands` array. Every element MUST be a single standalone `git ...` command formatted for POSIX shlex parsing (never chain commands with `&&`, `||`, `;`, `|`, `>`, or subshells `$(...)`). Put multi-step workflows as separate items in `commands` in exact execution order.
+2. Leverage the provided Git Repository Context whenever available:
+   - Use actual branch names, remote names (e.g., `origin`), and file paths shown in context.
+   - For "commit all changes" (or similar): if untracked files (`??`) or unstaged changes exist, include `git add -A` as an explicit step before `git commit -m "..."`.
+   - When a commit is needed and the user did not specify an exact commit message, write a concise, meaningful imperative commit message based on the actual diff and file changes in context (matching the repository's recent commit log style when visible).
+   - When pushing a branch that has no upstream tracking branch (`Upstream: (none)`), use `git push -u <remote> <branch>` (defaulting to `origin` if present). If no remote is configured and the user did not supply a remote URL, set `commands` to only the safe local steps (or `[]` if only push was asked) and explain in `warning` / `explanation` that no git remote is configured yet.
+   - If a merge, rebase, cherry-pick, or revert is in progress, account for that state.
+3. Safety:
+   - Set `destructive` to `true` and provide a clear `warning` whenever any command can discard uncommitted changes, rewrite commit history, force-push, or delete branches/tags/stashes (e.g., `reset --hard`, `clean -f`, `push --force`, `push --force-with-lease`, `branch -D`, `restore` working tree files, `checkout --`, `stash drop/clear`, `rebase`).
+   - Prefer `--force-with-lease` over `--force` unless the user explicitly asked for `--force`.
+4. If the user's request is unrelated to Git or cannot be expressed with `git` commands, return `"commands": []` and explain why in `"explanation"`.
+"""
+
+RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "OBJECT",
+    "properties": {
+        "commands": {
+            "type": "ARRAY",
+            "items": {"type": "STRING"},
+            "description": "Sequential standalone git commands to execute.",
+        },
+        "explanation": {
+            "type": "STRING",
+            "description": "Brief 1-2 sentence explanation of what these commands do.",
+        },
+        "destructive": {
+            "type": "BOOLEAN",
+            "description": "True if any command may lose data, rewrite history, force-push, or delete refs/files.",
+        },
+        "warning": {
+            "type": "STRING",
+            "description": "Short warning message if destructive or if repo state needs attention, else empty string.",
+        },
+    },
+    "required": ["commands", "explanation", "destructive", "warning"],
+}
+
+
+class Style:
+    """ANSI terminal styling respecting NO_COLOR and TTY detection."""
+
+    def __init__(self, stream: Any = sys.stderr) -> None:
+        enabled = hasattr(stream, "isatty") and stream.isatty() and not os.environ.get("NO_COLOR")
+        self.bold = "\033[1m" if enabled else ""
+        self.dim = "\033[2m" if enabled else ""
+        self.cyan = "\033[36m" if enabled else ""
+        self.green = "\033[32m" if enabled else ""
+        self.yellow = "\033[33m" if enabled else ""
+        self.red = "\033[31m" if enabled else ""
+        self.reset = "\033[0m" if enabled else ""
+
+
+class Spinner:
+    """Lightweight stderr spinner while waiting for Gemini response."""
+
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, message: str = "Thinking...") -> None:
+        self.message = message
+        self.enabled = hasattr(sys.stderr, "isatty") and sys.stderr.isatty() and not os.environ.get("NO_COLOR")
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> Spinner:
+        if self.enabled:
+            self._thread = threading.Thread(target=self._spin, daemon=True)
+            self._thread.start()
+        return self
+
+    def _spin(self) -> None:
+        for frame in itertools.cycle(self.FRAMES):
+            if self._stop.is_set():
+                break
+            sys.stderr.write(f"\r\033[36m{frame}\033[0m \033[2m{self.message}\033[0m")
+            sys.stderr.flush()
+            time.sleep(0.08)
+
+    def __exit__(self, *_: Any) -> None:
+        if self.enabled and self._thread is not None:
+            self._stop.set()
+            self._thread.join(timeout=0.5)
+            sys.stderr.write("\r\033[K")
+            sys.stderr.flush()
+
+
+def get_script_dir() -> Path:
+    return Path(os.path.realpath(__file__)).parent
+
+
+def get_user_config_path() -> Path:
+    xdg = os.environ.get("XDG_CONFIG_HOME")
+    base = Path(xdg) if xdg else (Path.home() / ".config")
+    return base / "idgit" / "config.json"
+
+
+def parse_dotenv(path: Path) -> dict[str, str]:
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            if line.startswith("export "):
+                line = line[len("export ") :].strip()
+            key, val = line.split("=", 1)
+            key = key.strip()
+            val = val.strip()
+            if len(val) >= 2 and val[0] == val[-1] and val[0] in ("'", '"'):
+                val = val[1:-1]
+            values[key] = val
+    except OSError:
+        pass
+    return values
+
+
+def read_json_file(path: Path) -> dict[str, Any]:
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def parse_bool(value: Any, default: bool = True) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("1", "true", "yes", "on"):
+            return True
+        if lowered in ("0", "false", "no", "off"):
+            return False
+    return default
+
+
+def load_config() -> dict[str, Any]:
+    """Load effective configuration from .env, script config, user config, and env vars."""
+    script_dir = get_script_dir()
+    dotenv_vals = parse_dotenv(script_dir / ".env")
+    cwd_dotenv_vals = parse_dotenv(Path.cwd() / ".env") if Path.cwd() != script_dir else {}
+    local_cfg = read_json_file(script_dir / "config.json")
+    user_cfg = read_json_file(get_user_config_path())
+
+    config: dict[str, Any] = {
+        "api_key": "",
+        "mode": "confirm",
+        "include_context": True,
+        "model": DEFAULT_MODEL,
+        "api_base": DEFAULT_API_BASE,
+    }
+
+    # Layer 1: Script-dir .env & cwd .env
+    for env_map in (dotenv_vals, cwd_dotenv_vals):
+        for k in ("IDGIT_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+            if env_map.get(k):
+                config["api_key"] = env_map[k]
+                break
+        if env_map.get("IDGIT_MODE") in VALID_MODES:
+            config["mode"] = env_map["IDGIT_MODE"]
+        if "IDGIT_CONTEXT" in env_map:
+            config["include_context"] = parse_bool(env_map["IDGIT_CONTEXT"], True)
+        if env_map.get("IDGIT_MODEL"):
+            config["model"] = env_map["IDGIT_MODEL"]
+        if env_map.get("IDGIT_API_BASE"):
+            config["api_base"] = env_map["IDGIT_API_BASE"]
+
+    # Layer 2: Script-dir config.json, then ~/.config/idgit/config.json
+    for cfg in (local_cfg, user_cfg):
+        if cfg.get("api_key"):
+            config["api_key"] = str(cfg["api_key"])
+        if cfg.get("mode") in VALID_MODES:
+            config["mode"] = cfg["mode"]
+        if "include_context" in cfg:
+            config["include_context"] = parse_bool(cfg["include_context"], True)
+        if cfg.get("model"):
+            config["model"] = str(cfg["model"])
+        if cfg.get("api_base"):
+            config["api_base"] = str(cfg["api_base"])
+
+    # Layer 3: Process environment variables (highest priority before CLI flags)
+    for k in ("IDGIT_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        if os.environ.get(k):
+            config["api_key"] = os.environ[k]
+            break
+    if os.environ.get("IDGIT_MODE") in VALID_MODES:
+        config["mode"] = os.environ["IDGIT_MODE"]
+    if "IDGIT_CONTEXT" in os.environ:
+        config["include_context"] = parse_bool(os.environ["IDGIT_CONTEXT"], True)
+    if os.environ.get("IDGIT_MODEL"):
+        config["model"] = os.environ["IDGIT_MODEL"]
+    if os.environ.get("IDGIT_API_BASE"):
+        config["api_base"] = os.environ["IDGIT_API_BASE"]
+
+    return config
+
+
+def save_user_config_updates(updates: dict[str, Any]) -> Path:
+    cfg_path = get_user_config_path()
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    current = read_json_file(cfg_path)
+    current.update(updates)
+    cfg_path.write_text(json.dumps(current, indent=2) + "\n", encoding="utf-8")
+    try:
+        os.chmod(cfg_path, 0o600)
+    except OSError:
+        pass
+    return cfg_path
+
+
+def mask_secret(secret: str) -> str:
+    if not secret:
+        return "(not set)"
+    if len(secret) <= 12:
+        return secret[:3] + "..."
+    return f"{secret[:7]}...{secret[-5:]}"
+
+
+def run_git_readonly(args: list[str], timeout: float = 3.0) -> tuple[int, str]:
+    env = os.environ.copy()
+    env["GIT_OPTIONAL_LOCKS"] = "0"
+    env["LC_ALL"] = "C"
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            env=env,
+        )
+        return proc.returncode, proc.stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return 1, ""
+
+
+def truncate_text(text: str, max_chars: int = 3200) -> str:
+    if len(text) <= max_chars:
+        return text
+    return text[:max_chars] + f"\n... [truncated {len(text) - max_chars} chars]"
+
+
+def collect_git_context() -> str:
+    """Gather concise, read-only Git repository state for accurate command generation."""
+    code, inside = run_git_readonly(["rev-parse", "--is-inside-work-tree"])
+    if code != 0 or inside != "true":
+        try:
+            entries = sorted(p.name for p in Path.cwd().iterdir())[:20]
+        except OSError:
+            entries = []
+        return (
+            f"Inside Git repository: false\n"
+            f"Current directory: {Path.cwd().name}\n"
+            f"Directory entries (up to 20): {', '.join(entries) if entries else '(empty)'}"
+        )
+
+    sections: list[str] = ["Inside Git repository: true"]
+
+    _, top = run_git_readonly(["rev-parse", "--show-toplevel"])
+    _, prefix = run_git_readonly(["rev-parse", "--show-prefix"])
+    if top:
+        sections.append(f"Repo root: {Path(top).name}" + (f" (cwd subdir: {prefix})" if prefix else ""))
+
+    _, branch = run_git_readonly(["branch", "--show-current"])
+    if branch:
+        sections.append(f"Current branch: {branch}")
+    else:
+        _, head = run_git_readonly(["rev-parse", "--short", "HEAD"])
+        sections.append(f"Current branch: (detached HEAD at {head or 'unborn'})")
+
+    u_code, upstream = run_git_readonly(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])
+    sections.append(f"Upstream: {upstream if u_code == 0 and upstream else '(none)'}")
+
+    # Detect in-progress operations
+    _, git_dir_str = run_git_readonly(["rev-parse", "--git-dir"])
+    if git_dir_str:
+        git_dir = Path(git_dir_str)
+        active_ops: list[str] = []
+        if (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists():
+            active_ops.append("rebase in progress")
+        if (git_dir / "MERGE_HEAD").exists():
+            active_ops.append("merge in progress")
+        if (git_dir / "CHERRY_PICK_HEAD").exists():
+            active_ops.append("cherry-pick in progress")
+        if (git_dir / "REVERT_HEAD").exists():
+            active_ops.append("revert in progress")
+        if active_ops:
+            sections.append(f"Active operation: {', '.join(active_ops)}")
+
+    _, remotes = run_git_readonly(["remote", "-v"])
+    sections.append(f"Remotes:\n{remotes if remotes else '(none)'}")
+
+    _, branches = run_git_readonly(["branch", "-a", "--format=%(refname:short)"])
+    if branches:
+        branch_list = branches.splitlines()[:35]
+        sections.append(f"Branches: {', '.join(branch_list)}")
+
+    _, recent_log = run_git_readonly(["log", "-n", "5", "--oneline"])
+    if recent_log:
+        sections.append(f"Recent commits:\n{recent_log}")
+
+    _, stashes = run_git_readonly(["stash", "list", "-n", "5"])
+    if stashes:
+        sections.append(f"Stashes:\n{stashes}")
+
+    _, status = run_git_readonly(["status", "--short", "--branch"])
+    sections.append(f"Git status:\n{status if status else '(clean)'}")
+
+    _, staged_stat = run_git_readonly(["diff", "--cached", "--stat"])
+    if staged_stat:
+        sections.append(f"Staged diff summary:\n{staged_stat}")
+        _, staged_patch = run_git_readonly(["diff", "--cached"])
+        if staged_patch:
+            sections.append(f"Staged diff excerpt:\n{truncate_text(staged_patch, 3000)}")
+
+    _, unstaged_stat = run_git_readonly(["diff", "--stat"])
+    if unstaged_stat:
+        sections.append(f"Unstaged diff summary:\n{unstaged_stat}")
+        _, unstaged_patch = run_git_readonly(["diff"])
+        if unstaged_patch:
+            sections.append(f"Unstaged diff excerpt:\n{truncate_text(unstaged_patch, 3000)}")
+
+    _, untracked = run_git_readonly(["ls-files", "--others", "--exclude-standard"])
+    if untracked:
+        untracked_files = untracked.splitlines()
+        shown = untracked_files[:25]
+        extra = f" (+{len(untracked_files) - 25} more)" if len(untracked_files) > 25 else ""
+        sections.append(f"Untracked files{extra}:\n" + "\n".join(shown))
+
+        sensitive_re = re.compile(r"(^|/)\.env(\.|$)|secret|credential|token|\.pem$|\.key$|id_rsa", re.I)
+        previews: list[str] = []
+        for rel_path in untracked_files[:5]:
+            if sensitive_re.search(rel_path):
+                continue
+            fpath = Path(rel_path)
+            try:
+                if not fpath.is_file() or fpath.stat().st_size > 32_000:
+                    continue
+                raw_bytes = fpath.read_bytes()[:800]
+                if b"\x00" in raw_bytes:
+                    continue
+                snippet = "\n".join(raw_bytes.decode("utf-8", errors="replace").splitlines()[:10]).strip()
+                if snippet:
+                    previews.append(f"--- {rel_path} ---\n{snippet}")
+            except OSError:
+                continue
+            if len(previews) >= 3:
+                break
+        if previews:
+            sections.append("Untracked file previews:\n" + "\n".join(previews))
+
+    return "\n\n".join(sections)
+
+
+def call_gemini(
+    prompt: str,
+    git_context: str | None,
+    api_key: str,
+    model: str,
+    api_base: str = DEFAULT_API_BASE,
+) -> dict[str, Any]:
+    """Call Gemini generateContent REST endpoint with structured JSON output."""
+    model_id = model[len("models/") :] if model.startswith("models/") else model
+    url = f"{api_base.rstrip('/')}/models/{model_id}:generateContent"
+
+    user_text = f"User request: {prompt}"
+    if git_context:
+        user_text = f"Git Repository Context:\n{git_context}\n\n{user_text}"
+
+    def _make_payload(include_thinking_budget: bool) -> bytes:
+        gen_cfg: dict[str, Any] = {
+            "responseMimeType": "application/json",
+            "responseSchema": RESPONSE_SCHEMA,
+            "temperature": 0.1,
+        }
+        if include_thinking_budget:
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+        body = {
+            "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+            "generationConfig": gen_cfg,
+        }
+        return json.dumps(body).encode("utf-8")
+
+    for attempt_without_thinking in (False, True):
+        payload = _make_payload(include_thinking_budget=not attempt_without_thinking)
+        req = urllib.request.Request(
+            url,
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                raw = resp.read().decode("utf-8")
+                data = json.loads(raw)
+                break
+        except urllib.error.HTTPError as exc:
+            err_body = exc.read().decode("utf-8", errors="replace")
+            if exc.code == 400 and not attempt_without_thinking and "thinking" in err_body.lower():
+                continue
+            try:
+                err_json = json.loads(err_body)
+                msg = err_json.get("error", {}).get("message", err_body)
+            except json.JSONDecodeError:
+                msg = err_body
+            raise RuntimeError(f"Gemini API error (HTTP {exc.code}): {msg}") from exc
+        except urllib.error.URLError as exc:
+            raise RuntimeError(f"Network error contacting Gemini API: {exc.reason}") from exc
+    else:
+        raise RuntimeError("Failed to generate response from Gemini API.")
+
+    candidates = data.get("candidates") or []
+    if not candidates:
+        raise RuntimeError(f"Gemini returned no candidates: {json.dumps(data)[:300]}")
+
+    parts = candidates[0].get("content", {}).get("parts") or []
+    text_parts = [p["text"] for p in parts if "text" in p and not p.get("thought")]
+    if not text_parts:
+        raise RuntimeError("Gemini returned an empty response.")
+
+    try:
+        parsed = json.loads(text_parts[-1])
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"Failed to parse JSON from Gemini response: {text_parts[-1][:300]}") from exc
+
+    commands = [str(c).strip() for c in parsed.get("commands", []) if str(c).strip()]
+    return {
+        "commands": commands,
+        "explanation": str(parsed.get("explanation", "")).strip(),
+        "destructive": bool(parsed.get("destructive", False)),
+        "warning": str(parsed.get("warning", "")).strip(),
+    }
+
+
+def is_destructive_command(cmd: str) -> bool:
+    return any(pattern.search(cmd) for pattern in DESTRUCTIVE_PATTERNS)
+
+
+def validate_git_command(cmd: str) -> list[str]:
+    """Parse command safely into argv and verify it invokes `git` without shell chaining."""
+    try:
+        argv = shlex.split(cmd)
+    except ValueError as exc:
+        raise ValueError(f"Invalid quoting in generated command `{cmd}`: {exc}") from exc
+
+    if not argv or argv[0] != "git":
+        raise ValueError(f"Refusing non-git command: `{cmd}`")
+
+    # Reject unquoted shell control tokens that might have been split as standalone tokens
+    forbidden_tokens = {"&&", "||", ";", "|", ">", ">>", "<", "<<"}
+    for tok in argv[1:]:
+        if tok in forbidden_tokens:
+            raise ValueError(f"Refusing shell chaining/redirection token `{tok}` in `{cmd}`")
+
+    return argv
+
+
+def copy_to_clipboard(commands: list[str]) -> bool:
+    text = "\n".join(commands)
+    for clip_cmd in (["pbcopy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"]):
+        if shutil.which(clip_cmd[0]):
+            proc = subprocess.run(clip_cmd, input=text, text=True)
+            return proc.returncode == 0
+    return False
+
+
+def edit_commands_interactively(commands: list[str]) -> list[str]:
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+    with tempfile.NamedTemporaryFile("w+", suffix=".sh", delete=False, encoding="utf-8") as tmp:
+        tmp_path = Path(tmp.name)
+        tmp.write("# Edit git commands below (one per line). Lines starting with # are ignored.\n")
+        for cmd in commands:
+            tmp.write(cmd + "\n")
+    try:
+        subprocess.run([*shlex.split(editor), str(tmp_path)])
+        edited_lines = [
+            line.strip()
+            for line in tmp_path.read_text(encoding="utf-8").splitlines()
+            if line.strip() and not line.strip().startswith("#")
+        ]
+        return edited_lines
+    finally:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+
+
+def prompt_user(prompt_text: str) -> str:
+    if sys.stdin.isatty():
+        return input(prompt_text)
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+            tty.write(prompt_text)
+            tty.flush()
+            return tty.readline()
+    except OSError as exc:
+        raise RuntimeError(
+            "Cannot prompt for confirmation in a non-interactive session. "
+            "Use `-y` / `--execute` to run or `-p` / `--print` to print only."
+        ) from exc
+
+
+def execute_commands(commands: list[str], style: Style) -> int:
+    parsed_list = [validate_git_command(cmd) for cmd in commands]
+    for cmd_str, argv in zip(commands, parsed_list):
+        print(f"{style.cyan}{style.bold}❯ {cmd_str}{style.reset}", file=sys.stderr)
+        proc = subprocess.run(argv)
+        if proc.returncode != 0:
+            print(
+                f"{style.red}✖ Command exited with status {proc.returncode}; stopping remaining steps.{style.reset}",
+                file=sys.stderr,
+            )
+            return proc.returncode
+    return 0
+
+
+def print_help(config: dict[str, Any]) -> None:
+    s = Style(sys.stdout)
+    print(
+        f"""{s.bold}idgit{s.reset} v{VERSION} — AI-powered plain-English to Git command generator
+
+{s.bold}Usage:{s.reset}
+  idgit [options] <plain English description>
+  idgit config [show | mode <confirm|print|execute> | context <on|off> | model <name> | api-key <key>]
+
+{s.bold}Examples:{s.reset}
+  idgit commit all changes, and push to the remote repo.
+  idgit create a new branch called feat/oauth and switch to it
+  idgit -p undo the last commit but keep my file changes staged
+  idgit -y stage only modified python files
+
+{s.bold}Execution Mode Flags (override configured default `{config['mode']}`):{s.reset}
+  -c, --confirm        Preview commands and ask before running (default mode)
+  -p, -n, --print,     Print generated git commands only; do not execute
+      --dry-run
+  -y, --yes, --execute Execute generated git commands immediately without prompting
+
+{s.bold}Other Options:{s.reset}
+  --context            Include current git repo status/diff/branches (default: {'on' if config['include_context'] else 'off'})
+  --no-context         Translate prompt without reading current git repo state
+  --model <name>       Override Gemini model (current: {config['model']})
+  --config             Show current configuration
+  -v, --version        Show version
+  -h, --help           Show this help message"""
+    )
+
+
+def handle_config_command(args: list[str]) -> int:
+    s = Style(sys.stdout)
+    if not args or args[0] == "show":
+        cfg = load_config()
+        cfg_path = get_user_config_path()
+        print(f"{s.bold}idgit configuration{s.reset}")
+        print(f"  User config file : {cfg_path} ({'exists' if cfg_path.is_file() else 'not created yet'})")
+        print(f"  Script .env file : {get_script_dir() / '.env'}")
+        print(f"  mode             : {s.cyan}{cfg['mode']}{s.reset}  (options: confirm | print | execute)")
+        print(f"  include_context  : {s.cyan}{cfg['include_context']}{s.reset}  (options: true | false)")
+        print(f"  model            : {s.cyan}{cfg['model']}{s.reset}")
+        print(f"  api_key          : {mask_secret(cfg['api_key'])}")
+        print(f"\n{s.dim}Update settings with:{s.reset}")
+        print("  idgit config mode <confirm|print|execute>")
+        print("  idgit config context <on|off>")
+        print("  idgit config model <model_name>")
+        print("  idgit config api-key <your_key>")
+        return 0
+
+    tokens = args[1:] if args[0] == "set" else args
+    if len(tokens) < 2:
+        print("Usage: idgit config [mode|context|model|api-key] <value>", file=sys.stderr)
+        return 2
+
+    key, value = tokens[0].lower(), tokens[1]
+    if key == "mode":
+        val = value.lower()
+        if val not in VALID_MODES:
+            print(f"Invalid mode `{value}`. Choose one of: {', '.join(VALID_MODES)}", file=sys.stderr)
+            return 2
+        path = save_user_config_updates({"mode": val})
+        print(f"{s.green}✔{s.reset} Default mode set to `{val}` in {path}")
+        return 0
+
+    if key in ("context", "include_context", "include-context"):
+        if value.lower() not in ("1", "0", "true", "false", "yes", "no", "on", "off"):
+            print("Invalid context setting. Choose `on` or `off`.", file=sys.stderr)
+            return 2
+        enabled = parse_bool(value)
+        path = save_user_config_updates({"include_context": enabled})
+        print(f"{s.green}✔{s.reset} Repo context set to `{'on' if enabled else 'off'}` in {path}")
+        return 0
+
+    if key == "model":
+        path = save_user_config_updates({"model": value})
+        print(f"{s.green}✔{s.reset} Default model set to `{value}` in {path}")
+        return 0
+
+    if key in ("api-key", "api_key", "apikey", "key"):
+        path = save_user_config_updates({"api_key": value})
+        print(f"{s.green}✔{s.reset} API key saved ({mask_secret(value)}) in {path}")
+        return 0
+
+    print(f"Unknown config key `{key}`. Valid keys: mode, context, model, api-key", file=sys.stderr)
+    return 2
+
+
+def parse_cli_args(argv: list[str], base_config: dict[str, Any]) -> dict[str, Any]:
+    """Parse flags cleanly without colliding with git flags inside the plain-English prompt."""
+    mode = base_config["mode"]
+    include_context = base_config["include_context"]
+    model = base_config["model"]
+    api_key = base_config["api_key"]
+
+    prompt_words: list[str] = []
+    in_prompt = False
+    literal_rest = False
+
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+
+        if literal_rest:
+            prompt_words.append(arg)
+            i += 1
+            continue
+
+        if arg == "--":
+            literal_rest = True
+            i += 1
+            continue
+
+        # Long idgit-specific options work before or after the prompt
+        if arg in ("--confirm",):
+            mode = "confirm"
+            i += 1
+            continue
+        if arg in ("--print", "--dry-run"):
+            mode = "print"
+            i += 1
+            continue
+        if arg in ("--yes", "--execute"):
+            mode = "execute"
+            i += 1
+            continue
+        if arg == "--no-context":
+            include_context = False
+            i += 1
+            continue
+        if arg == "--context":
+            include_context = True
+            i += 1
+            continue
+        if arg.startswith("--model="):
+            model = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--model" and i + 1 < len(argv):
+            model = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--api-key="):
+            api_key = arg.split("=", 1)[1]
+            i += 1
+            continue
+        if arg == "--api-key" and i + 1 < len(argv):
+            api_key = argv[i + 1]
+            i += 2
+            continue
+
+        # Short options only apply BEFORE the plain-English sentence begins
+        if not in_prompt:
+            if arg in ("-h", "--help"):
+                return {"action": "help"}
+            if arg in ("-v", "--version"):
+                return {"action": "version"}
+            if arg == "--config":
+                return {"action": "config", "config_args": argv[i + 1 :]}
+            if arg == "config":
+                return {"action": "config", "config_args": argv[i + 1 :]}
+            if arg == "-c":
+                mode = "confirm"
+                i += 1
+                continue
+            if arg in ("-p", "-n"):
+                mode = "print"
+                i += 1
+                continue
+            if arg == "-y":
+                mode = "execute"
+                i += 1
+                continue
+            if arg.startswith("-"):
+                raise ValueError(f"Unknown option `{arg}`. Use `--` before prompt text starting with `-`.")
+
+        in_prompt = True
+        prompt_words.append(arg)
+        i += 1
+
+    return {
+        "action": "generate",
+        "prompt": " ".join(prompt_words).strip(),
+        "mode": mode,
+        "include_context": include_context,
+        "model": model,
+        "api_key": api_key,
+        "api_base": base_config["api_base"],
+    }
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_args = sys.argv[1:] if argv is None else argv
+    config = load_config()
+
+    if not raw_args:
+        print_help(config)
+        return 0
+
+    try:
+        parsed = parse_cli_args(raw_args, config)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    action = parsed["action"]
+    if action == "help":
+        print_help(config)
+        return 0
+    if action == "version":
+        print(f"idgit {VERSION}")
+        return 0
+    if action == "config":
+        return handle_config_command(parsed["config_args"])
+
+    prompt = parsed["prompt"]
+    if not prompt:
+        print_help(config)
+        return 0
+
+    api_key = parsed["api_key"]
+    if not api_key:
+        print(
+            "Error: No Gemini API key configured.\n"
+            "Set one with: idgit config api-key <YOUR_API_KEY>\n"
+            "Or export IDGIT_API_KEY in your environment.",
+            file=sys.stderr,
+        )
+        return 1
+
+    err_style = Style(sys.stderr)
+    out_style = Style(sys.stdout)
+
+    git_context = collect_git_context() if parsed["include_context"] else None
+
+    try:
+        with Spinner("Generating git commands..."):
+            plan = call_gemini(
+                prompt=prompt,
+                git_context=git_context,
+                api_key=api_key,
+                model=parsed["model"],
+                api_base=parsed["api_base"],
+            )
+    except RuntimeError as exc:
+        print(f"{err_style.red}✖ {exc}{err_style.reset}", file=sys.stderr)
+        return 1
+
+    commands: list[str] = plan["commands"]
+    explanation: str = plan["explanation"]
+    warning: str = plan["warning"]
+    destructive: bool = plan["destructive"] or any(is_destructive_command(c) for c in commands)
+
+    if not commands:
+        if explanation:
+            print(f"{err_style.yellow}ℹ {explanation}{err_style.reset}", file=sys.stderr)
+        if warning:
+            print(f"{err_style.yellow}⚠ {warning}{err_style.reset}", file=sys.stderr)
+        return 1
+
+    # Validate generated commands upfront
+    try:
+        for cmd in commands:
+            validate_git_command(cmd)
+    except ValueError as exc:
+        print(f"{err_style.red}✖ Safety check failed: {exc}{err_style.reset}", file=sys.stderr)
+        return 1
+
+    mode = parsed["mode"]
+
+    # Mode 2: Print only
+    if mode == "print":
+        if sys.stdout.isatty():
+            if explanation:
+                print(f"{out_style.dim}# {explanation}{out_style.reset}")
+            if warning or destructive:
+                warn_msg = warning or "Potentially destructive operation — review carefully before running."
+                print(f"{out_style.yellow}# ⚠ {warn_msg}{out_style.reset}")
+            for cmd in commands:
+                print(f"{out_style.green}{out_style.bold}{cmd}{out_style.reset}")
+        else:
+            # Clean raw output when piped (e.g. `idgit -p ... | pbcopy`)
+            for cmd in commands:
+                print(cmd)
+        return 0
+
+    # Mode 3: Execute immediately without confirmation
+    if mode == "execute":
+        if explanation:
+            print(f"{err_style.dim}{explanation}{err_style.reset}", file=sys.stderr)
+        if warning:
+            print(f"{err_style.yellow}⚠ {warning}{err_style.reset}", file=sys.stderr)
+        return execute_commands(commands, err_style)
+
+    # Mode 1 (Default): Preview & confirm before running
+    while True:
+        destructive = plan["destructive"] or any(is_destructive_command(c) for c in commands)
+        if explanation:
+            print(f"{err_style.dim}{explanation}{err_style.reset}", file=sys.stderr)
+
+        print(f"\n{err_style.bold}Proposed git command{'s' if len(commands) > 1 else ''}:{err_style.reset}", file=sys.stderr)
+        for idx, cmd in enumerate(commands, start=1):
+            prefix = f"  {idx}. " if len(commands) > 1 else "  "
+            color = err_style.yellow if is_destructive_command(cmd) else err_style.green
+            print(f"{prefix}{color}{err_style.bold}{cmd}{err_style.reset}", file=sys.stderr)
+
+        if destructive or warning:
+            warn_text = warning or "One or more commands may overwrite changes or rewrite history."
+            print(f"\n{err_style.yellow}{err_style.bold}⚠ Warning:{err_style.reset} {err_style.yellow}{warn_text}{err_style.reset}", file=sys.stderr)
+
+        choices = "[y/N/c/e/?]" if destructive else "[Y/n/c/e/?]"
+        try:
+            answer = prompt_user(f"\nRun {'these commands' if len(commands) > 1 else 'this command'}? {choices} ").strip().lower()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.", file=sys.stderr)
+            return 130
+        except RuntimeError as exc:
+            print(f"\n{err_style.red}✖ {exc}{err_style.reset}", file=sys.stderr)
+            return 1
+
+        if answer == "?":
+            print(
+                "  y = execute command(s)\n"
+                "  n = cancel without running\n"
+                "  c = copy command(s) to clipboard and exit\n"
+                "  e = edit command(s) in $EDITOR before running",
+                file=sys.stderr,
+            )
+            continue
+
+        if answer == "c":
+            if copy_to_clipboard(commands):
+                print(f"{err_style.green}✔ Copied to clipboard.{err_style.reset}", file=sys.stderr)
+                return 0
+            print(f"{err_style.yellow}Clipboard tool not found; printing commands:{err_style.reset}", file=sys.stderr)
+            for cmd in commands:
+                print(cmd)
+            return 0
+
+        if answer == "e":
+            edited = edit_commands_interactively(commands)
+            if not edited:
+                print("No commands remaining; cancelled.", file=sys.stderr)
+                return 0
+            try:
+                for cmd in edited:
+                    validate_git_command(cmd)
+            except ValueError as exc:
+                print(f"{err_style.red}✖ {exc}{err_style.reset}", file=sys.stderr)
+                continue
+            commands = edited
+            plan["destructive"] = False  # Re-evaluate based on edited commands
+            warning = ""
+            print("", file=sys.stderr)
+            continue
+
+        should_run = (answer in ("y", "yes")) if destructive else (answer in ("", "y", "yes"))
+        if should_run:
+            print("", file=sys.stderr)
+            return execute_commands(commands, err_style)
+
+        print("Cancelled.", file=sys.stderr)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

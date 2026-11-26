@@ -1,0 +1,79 @@
+# idgit
+
+**idgit** translates plain-English instructions into accurate, idiomatic `git` commands using Gemini AI — aware of your current branch, remotes, staged/unstaged diffs, and recent commit style.
+
+## Quick Start
+
+```bash
+idgit commit all changes, and push to the remote repo.
+```
+
+More examples:
+
+```bash
+idgit create a new branch called feat/oauth and switch to it
+idgit undo the last commit but keep my changes staged
+idgit show commits from the last 2 weeks touching auth
+idgit -p squash the last 3 commits
+idgit -y stage all modified python files
+```
+
+> **Tip (zsh):** If your plain-English prompt contains `?` or `*` without quotes, either wrap the prompt in quotes or add `alias idgit='noglob idgit'` to `~/.zshrc`.
+
+## Execution Modes
+
+`idgit` supports three execution modes, configurable globally or per command:
+
+| Mode | Default? | CLI Flag | Behavior |
+| :--- | :---: | :--- | :--- |
+| `confirm` | **Yes** | `-c`, `--confirm` | Displays the generated command(s) + explanation and prompts `[Y/n/c/e/?]` (`y` = run, `n` = cancel, `c` = copy to clipboard, `e` = edit in `$EDITOR`). Destructive commands show a warning and default to `N`. |
+| `print` | No | `-p`, `-n`, `--print`, `--dry-run` | Prints generated command(s) without running them. Outputs clean raw commands when piped (e.g. `idgit -p ... \| pbcopy`). |
+| `execute` | No | `-y`, `--yes`, `--execute` | Runs generated command(s) immediately without prompting, stopping on the first non-zero exit code. |
+
+## Configuration
+
+View your active configuration:
+
+```bash
+idgit config
+```
+
+Change your default settings (saved in `~/.config/idgit/config.json` with `0600` permissions):
+
+```bash
+# Switch default behavior between confirm, print, and execute
+idgit config mode confirm
+idgit config mode print
+idgit config mode execute
+
+# Toggle automatic git repository context inspection (branch, remotes, status, diff)
+idgit config context on
+idgit config context off
+
+# Change the Gemini model
+idgit config model gemini-3.8-flash
+
+# Update your API key
+idgit config api-key YOUR_GEMINI_API_KEY
+```
+
+Configuration precedence (highest to lowest):
+1. Command-line flags (`-c`, `-p`, `-y`, `--no-context`, `--model`, `--api-key`)
+2. Environment variables (`IDGIT_API_KEY` / `GEMINI_API_KEY`, `IDGIT_MODE`, `IDGIT_CONTEXT`, `IDGIT_MODEL`)
+3. User config file (`~/.config/idgit/config.json`)
+4. Gitignored `.env` / `config.json` in the `idgit` directory
+
+## Installation
+
+Zero third-party dependencies — requires only **Python 3.9+** and `git`.
+
+```bash
+chmod +x /Users/davefriedman2023/developer-stuff/idgit/idgit
+ln -sf /Users/davefriedman2023/developer-stuff/idgit/idgit ~/.local/bin/idgit
+```
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
