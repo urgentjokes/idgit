@@ -58,6 +58,13 @@ idgit config mode confirm
 idgit config mode print
 idgit config mode execute
 
+# Untracked files are ignored by default; toggle whether to include or ignore them
+idgit config untracked off   # default (also accepts `ignore`)
+idgit config untracked on    # include untracked files (also accepts `include`)
+
+# Or override per command with -u / --untracked or --no-untracked
+idgit -u commit all changes, and push to the remote repo.
+
 # Toggle automatic git repository context inspection (branch, remotes, status, diff)
 idgit config context on
 idgit config context off
@@ -82,8 +89,8 @@ idgit --model gemini-3.5-flash-lite show the last commit
 ```
 
 Configuration precedence (highest to lowest):
-1. Command-line flags (`-c`, `-p`, `-y`, `--no-context`, `--model`, `--api-key`)
-2. Environment variables (`IDGIT_API_KEY` / `GEMINI_API_KEY`, `IDGIT_MODE`, `IDGIT_CONTEXT`, `IDGIT_MODEL`)
+1. Command-line flags (`-c`, `-p`, `-y`, `-u`/`--untracked`, `--no-untracked`, `--no-context`, `--model`, `--api-key`)
+2. Environment variables (`IDGIT_API_KEY` / `GEMINI_API_KEY`, `IDGIT_MODE`, `IDGIT_UNTRACKED`, `IDGIT_CONTEXT`, `IDGIT_MODEL`)
 3. User config file (`~/.config/idgit/config.json`)
 4. Gitignored `.env` / `config.json` in the `idgit` directory
 

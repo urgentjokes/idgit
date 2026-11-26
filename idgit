@@ -41,9 +41,11 @@ SYSTEM_INSTRUCTION = """You are idgit, an expert Git CLI assistant that translat
 
 Rules:
 1. Return ONLY valid `git` commands in the `commands` array. Every element MUST be a single standalone `git ...` command formatted for POSIX shlex parsing (never chain commands with `&&`, `||`, `;`, `|`, `>`, or subshells `$(...)`). Put multi-step workflows as separate items in `commands` in exact execution order.
-2. Leverage the provided Git Repository Context whenever available:
+2. Leverage the provided Git Repository Context and Untracked Files Policy whenever available:
    - Use actual branch names, remote names (e.g., `origin`), and file paths shown in context.
-   - For "commit all changes" (or similar): if untracked files (`??`) or unstaged changes exist, include `git add -A` as an explicit step before `git commit -m "..."`.
+   - Respect the `Untracked files policy`:
+     * When `IGNORE` (the default): ignore untracked files unless the user's request explicitly asks for untracked files or names specific files to add. For general requests like "commit all changes", "stage all changes", or "stash changes", act ONLY on tracked files (e.g., use `git add -u` before `git commit -m "..."`, or `git stash` without `-u`; NEVER use `git add -A` or `git add .`). If the user asks to commit/stage changes when there are NO staged or unstaged tracked changes (only ignored untracked files), return `"commands": []` and explain in `"warning"` that there are no tracked changes (mentioning `--untracked` or `idgit config untracked on` to include untracked files).
+     * When `INCLUDE`: include untracked files in general staging/committing/stashing operations (e.g., use `git add -A` before `git commit -m "..."`, or `git stash -u`).
    - When a commit is needed and the user did not specify an exact commit message, write a concise, meaningful imperative commit message based on the actual diff and file changes in context (matching the repository's recent commit log style when visible).
    - When pushing a branch that has no upstream tracking branch (`Upstream: (none)`), use `git push -u <remote> <branch>` (defaulting to `origin` if present). If no remote is configured and the user did not supply a remote URL, set `commands` to only the safe local steps (or `[]` if only push was asked) and explain in `warning` / `explanation` that no git remote is configured yet.
    - If a merge, rebase, cherry-pick, or revert is in progress, account for that state.
@@ -179,9 +181,9 @@ def parse_bool(value: Any, default: bool = True) -> bool:
         return value
     if isinstance(value, str):
         lowered = value.strip().lower()
-        if lowered in ("1", "true", "yes", "on"):
+        if lowered in ("1", "true", "yes", "on", "include"):
             return True
-        if lowered in ("0", "false", "no", "off"):
+        if lowered in ("0", "false", "no", "off", "ignore"):
             return False
     return default
 
@@ -198,6 +200,7 @@ def load_config() -> dict[str, Any]:
         "api_key": "",
         "mode": "confirm",
         "include_context": True,
+        "include_untracked": False,
         "model": DEFAULT_MODEL,
         "api_base": DEFAULT_API_BASE,
     }
@@ -212,6 +215,8 @@ def load_config() -> dict[str, Any]:
             config["mode"] = env_map["IDGIT_MODE"]
         if "IDGIT_CONTEXT" in env_map:
             config["include_context"] = parse_bool(env_map["IDGIT_CONTEXT"], True)
+        if "IDGIT_UNTRACKED" in env_map:
+            config["include_untracked"] = parse_bool(env_map["IDGIT_UNTRACKED"], False)
         if env_map.get("IDGIT_MODEL"):
             config["model"] = env_map["IDGIT_MODEL"]
         if env_map.get("IDGIT_API_BASE"):
@@ -225,6 +230,10 @@ def load_config() -> dict[str, Any]:
             config["mode"] = cfg["mode"]
         if "include_context" in cfg:
             config["include_context"] = parse_bool(cfg["include_context"], True)
+        if "include_untracked" in cfg:
+            config["include_untracked"] = parse_bool(cfg["include_untracked"], False)
+        elif "untracked" in cfg:
+            config["include_untracked"] = parse_bool(cfg["untracked"], False)
         if cfg.get("model"):
             config["model"] = str(cfg["model"])
         if cfg.get("api_base"):
@@ -239,6 +248,8 @@ def load_config() -> dict[str, Any]:
         config["mode"] = os.environ["IDGIT_MODE"]
     if "IDGIT_CONTEXT" in os.environ:
         config["include_context"] = parse_bool(os.environ["IDGIT_CONTEXT"], True)
+    if "IDGIT_UNTRACKED" in os.environ:
+        config["include_untracked"] = parse_bool(os.environ["IDGIT_UNTRACKED"], False)
     if os.environ.get("IDGIT_MODEL"):
         config["model"] = os.environ["IDGIT_MODEL"]
     if os.environ.get("IDGIT_API_BASE"):
@@ -291,7 +302,7 @@ def truncate_text(text: str, max_chars: int = 3200) -> str:
     return text[:max_chars] + f"\n... [truncated {len(text) - max_chars} chars]"
 
 
-def collect_git_context() -> str:
+def collect_git_context(include_untracked: bool = False) -> str:
     """Gather concise, read-only Git repository state for accurate command generation."""
     code, inside = run_git_readonly(["rev-parse", "--is-inside-work-tree"])
     if code != 0 or inside != "true":
@@ -354,7 +365,8 @@ def collect_git_context() -> str:
     if stashes:
         sections.append(f"Stashes:\n{stashes}")
 
-    _, status = run_git_readonly(["status", "--short", "--branch"])
+    status_args = ["status", "--short", "--branch"] if include_untracked else ["status", "--short", "--branch", "-uno"]
+    _, status = run_git_readonly(status_args)
     sections.append(f"Git status:\n{status if status else '(clean)'}")
 
     _, staged_stat = run_git_readonly(["diff", "--cached", "--stat"])
@@ -374,31 +386,37 @@ def collect_git_context() -> str:
     _, untracked = run_git_readonly(["ls-files", "--others", "--exclude-standard"])
     if untracked:
         untracked_files = untracked.splitlines()
-        shown = untracked_files[:25]
-        extra = f" (+{len(untracked_files) - 25} more)" if len(untracked_files) > 25 else ""
-        sections.append(f"Untracked files{extra}:\n" + "\n".join(shown))
+        if not include_untracked:
+            sections.append(
+                f"Untracked files: {len(untracked_files)} ignored "
+                "(Untracked files policy is IGNORE; do NOT stage or commit untracked files unless explicitly asked)"
+            )
+        else:
+            shown = untracked_files[:25]
+            extra = f" (+{len(untracked_files) - 25} more)" if len(untracked_files) > 25 else ""
+            sections.append(f"Untracked files{extra}:\n" + "\n".join(shown))
 
-        sensitive_re = re.compile(r"(^|/)\.env(\.|$)|secret|credential|token|\.pem$|\.key$|id_rsa", re.I)
-        previews: list[str] = []
-        for rel_path in untracked_files[:5]:
-            if sensitive_re.search(rel_path):
-                continue
-            fpath = Path(rel_path)
-            try:
-                if not fpath.is_file() or fpath.stat().st_size > 32_000:
+            sensitive_re = re.compile(r"(^|/)\.env(\.|$)|secret|credential|token|\.pem$|\.key$|id_rsa", re.I)
+            previews: list[str] = []
+            for rel_path in untracked_files[:5]:
+                if sensitive_re.search(rel_path):
                     continue
-                raw_bytes = fpath.read_bytes()[:800]
-                if b"\x00" in raw_bytes:
+                fpath = Path(rel_path)
+                try:
+                    if not fpath.is_file() or fpath.stat().st_size > 32_000:
+                        continue
+                    raw_bytes = fpath.read_bytes()[:800]
+                    if b"\x00" in raw_bytes:
+                        continue
+                    snippet = "\n".join(raw_bytes.decode("utf-8", errors="replace").splitlines()[:10]).strip()
+                    if snippet:
+                        previews.append(f"--- {rel_path} ---\n{snippet}")
+                except OSError:
                     continue
-                snippet = "\n".join(raw_bytes.decode("utf-8", errors="replace").splitlines()[:10]).strip()
-                if snippet:
-                    previews.append(f"--- {rel_path} ---\n{snippet}")
-            except OSError:
-                continue
-            if len(previews) >= 3:
-                break
-        if previews:
-            sections.append("Untracked file previews:\n" + "\n".join(previews))
+                if len(previews) >= 3:
+                    break
+            if previews:
+                sections.append("Untracked file previews:\n" + "\n".join(previews))
 
     return "\n\n".join(sections)
 
@@ -423,14 +441,18 @@ def call_gemini(
     api_key: str,
     model: str,
     api_base: str = DEFAULT_API_BASE,
+    include_untracked: bool = False,
 ) -> dict[str, Any]:
     """Call Gemini generateContent REST endpoint with automatic model-capability fallbacks."""
     model_id = model[len("models/") :] if model.startswith("models/") else model
     url = f"{api_base.rstrip('/')}/models/{model_id}:generateContent"
 
-    user_text = f"User request: {prompt}"
+    policy_str = "INCLUDE" if include_untracked else "IGNORE"
+    user_parts: list[str] = [f"Untracked files policy: {policy_str}"]
     if git_context:
-        user_text = f"Git Repository Context:\n{git_context}\n\n{user_text}"
+        user_parts.append(f"Git Repository Context:\n{git_context}")
+    user_parts.append(f"User request: {prompt}")
+    user_text = "\n\n".join(user_parts)
 
     # Build ordered candidate payloads from fastest/strictest to broadest compatibility:
     # 1. Structured schema + LOW thinking level (fast path for Gemini 3.x models)
@@ -620,7 +642,7 @@ def print_help(config: dict[str, Any]) -> None:
 
 {s.bold}Usage:{s.reset}
   idgit [options] <plain English description>
-  idgit config [show | mode <confirm|print|execute> | context <on|off> | model <name> | api-key <key>]
+  idgit config [show | mode <confirm|print|execute> | untracked <on|off> | context <on|off> | model <name> | api-key <key>]
   idgit models [--all]
 
 {s.bold}Examples:{s.reset}
@@ -636,6 +658,8 @@ def print_help(config: dict[str, Any]) -> None:
   -y, --yes, --execute Execute generated git commands immediately without prompting
 
 {s.bold}Other Options:{s.reset}
+  -u, --untracked      Include untracked files (default: {'include' if config['include_untracked'] else 'ignore'})
+  --no-untracked       Ignore untracked files
   --context            Include current git repo status/diff/branches (default: {'on' if config['include_context'] else 'off'})
   --no-context         Translate prompt without reading current git repo state
   --model <name>       Override Gemini model (current: {config['model']})
@@ -654,12 +678,14 @@ def handle_config_command(args: list[str]) -> int:
         print(f"{s.bold}idgit configuration{s.reset}")
         print(f"  User config file : {cfg_path} ({'exists' if cfg_path.is_file() else 'not created yet'})")
         print(f"  Script .env file : {get_script_dir() / '.env'}")
-        print(f"  mode             : {s.cyan}{cfg['mode']}{s.reset}  (options: confirm | print | execute)")
-        print(f"  include_context  : {s.cyan}{cfg['include_context']}{s.reset}  (options: true | false)")
-        print(f"  model            : {s.cyan}{cfg['model']}{s.reset}")
-        print(f"  api_key          : {mask_secret(cfg['api_key'])}")
+        print(f"  mode               : {s.cyan}{cfg['mode']}{s.reset}  (options: confirm | print | execute)")
+        print(f"  include_untracked  : {s.cyan}{cfg['include_untracked']}{s.reset}  (options: on/include | off/ignore)")
+        print(f"  include_context    : {s.cyan}{cfg['include_context']}{s.reset}  (options: true | false)")
+        print(f"  model              : {s.cyan}{cfg['model']}{s.reset}")
+        print(f"  api_key            : {mask_secret(cfg['api_key'])}")
         print(f"\n{s.dim}Update settings with:{s.reset}")
         print("  idgit config mode <confirm|print|execute>")
+        print("  idgit config untracked <on|off>")
         print("  idgit config context <on|off>")
         print("  idgit config model <model_name>")
         print("  idgit config api-key <your_key>")
@@ -667,7 +693,7 @@ def handle_config_command(args: list[str]) -> int:
 
     tokens = args[1:] if args[0] == "set" else args
     if len(tokens) < 2:
-        print("Usage: idgit config [mode|context|model|api-key] <value>", file=sys.stderr)
+        print("Usage: idgit config [mode|untracked|context|model|api-key] <value>", file=sys.stderr)
         return 2
 
     key, value = tokens[0].lower(), tokens[1]
@@ -678,6 +704,16 @@ def handle_config_command(args: list[str]) -> int:
             return 2
         path = save_user_config_updates({"mode": val})
         print(f"{s.green}✔{s.reset} Default mode set to `{val}` in {path}")
+        return 0
+
+    if key in ("untracked", "include_untracked", "include-untracked"):
+        if value.lower() not in ("1", "0", "true", "false", "yes", "no", "on", "off", "include", "ignore"):
+            print("Invalid untracked setting. Choose `on` (`include`) or `off` (`ignore`).", file=sys.stderr)
+            return 2
+        enabled = parse_bool(value, False)
+        path = save_user_config_updates({"include_untracked": enabled})
+        label = "include untracked files (on)" if enabled else "ignore untracked files (off)"
+        print(f"{s.green}✔{s.reset} Untracked changes set to `{label}` in {path}")
         return 0
 
     if key in ("context", "include_context", "include-context"):
@@ -699,7 +735,7 @@ def handle_config_command(args: list[str]) -> int:
         print(f"{s.green}✔{s.reset} API key saved ({mask_secret(value)}) in {path}")
         return 0
 
-    print(f"Unknown config key `{key}`. Valid keys: mode, context, model, api-key", file=sys.stderr)
+    print(f"Unknown config key `{key}`. Valid keys: mode, untracked, context, model, api-key", file=sys.stderr)
     return 2
 
 
@@ -751,6 +787,7 @@ def parse_cli_args(argv: list[str], base_config: dict[str, Any]) -> dict[str, An
     """Parse flags cleanly without colliding with git flags inside the plain-English prompt."""
     mode = base_config["mode"]
     include_context = base_config["include_context"]
+    include_untracked = base_config.get("include_untracked", False)
     model = base_config["model"]
     api_key = base_config["api_key"]
 
@@ -791,6 +828,14 @@ def parse_cli_args(argv: list[str], base_config: dict[str, Any]) -> dict[str, An
             continue
         if arg == "--context":
             include_context = True
+            i += 1
+            continue
+        if arg in ("--untracked", "--include-untracked"):
+            include_untracked = True
+            i += 1
+            continue
+        if arg in ("--no-untracked", "--ignore-untracked"):
+            include_untracked = False
             i += 1
             continue
         if arg.startswith("--model="):
@@ -834,6 +879,10 @@ def parse_cli_args(argv: list[str], base_config: dict[str, Any]) -> dict[str, An
                 mode = "execute"
                 i += 1
                 continue
+            if arg == "-u":
+                include_untracked = True
+                i += 1
+                continue
             if arg.startswith("-"):
                 raise ValueError(f"Unknown option `{arg}`. Use `--` before prompt text starting with `-`.")
 
@@ -846,6 +895,7 @@ def parse_cli_args(argv: list[str], base_config: dict[str, Any]) -> dict[str, An
         "prompt": " ".join(prompt_words).strip(),
         "mode": mode,
         "include_context": include_context,
+        "include_untracked": include_untracked,
         "model": model,
         "api_key": api_key,
         "api_base": base_config["api_base"],
@@ -896,7 +946,8 @@ def main(argv: list[str] | None = None) -> int:
     err_style = Style(sys.stderr)
     out_style = Style(sys.stdout)
 
-    git_context = collect_git_context() if parsed["include_context"] else None
+    include_untracked = parsed["include_untracked"]
+    git_context = collect_git_context(include_untracked=include_untracked) if parsed["include_context"] else None
 
     try:
         with Spinner("Generating git commands..."):
@@ -906,6 +957,7 @@ def main(argv: list[str] | None = None) -> int:
                 api_key=api_key,
                 model=parsed["model"],
                 api_base=parsed["api_base"],
+                include_untracked=include_untracked,
             )
     except RuntimeError as exc:
         print(f"{err_style.red}✖ {exc}{err_style.reset}", file=sys.stderr)

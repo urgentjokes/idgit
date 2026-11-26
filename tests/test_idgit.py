@@ -22,6 +22,7 @@ class IdgitTests(unittest.TestCase):
             "api_key": "AQ.testkey12345",
             "mode": "confirm",
             "include_context": True,
+            "include_untracked": False,
             "model": "gemini-3.8-flash",
             "api_base": idgit.DEFAULT_API_BASE,
         }
@@ -35,6 +36,7 @@ class IdgitTests(unittest.TestCase):
         self.assertEqual(parsed["prompt"], "commit all changes, and push to the remote repo.")
         self.assertEqual(parsed["mode"], "confirm")
         self.assertTrue(parsed["include_context"])
+        self.assertFalse(parsed["include_untracked"])
 
     def test_parse_mode_flags_and_preserve_git_flags_in_prompt(self) -> None:
         parsed = idgit.parse_cli_args(
@@ -85,7 +87,26 @@ class IdgitTests(unittest.TestCase):
                 rc_bad = idgit.handle_config_command(["mode", "invalid_mode"])
                 self.assertEqual(rc_bad, 2)
 
-    def test_collect_git_context_skips_sensitive_untracked_previews(self) -> None:
+                # Untracked config defaults to False and supports on/off/include/ignore
+                for val, expected in (("on", True), ("off", False), ("include", True), ("ignore", False)):
+                    rc_u = idgit.handle_config_command(["untracked", val])
+                    self.assertEqual(rc_u, 0)
+                    self.assertEqual(idgit.load_config()["include_untracked"], expected)
+
+    def test_untracked_cli_flags_and_prompt_preservation(self) -> None:
+        p1 = idgit.parse_cli_args(["-u", "commit", "all", "changes"], self.base_cfg())
+        self.assertTrue(p1["include_untracked"])
+        self.assertEqual(p1["prompt"], "commit all changes")
+
+        p2 = idgit.parse_cli_args(["push", "with", "-u", "origin", "main"], self.base_cfg())
+        self.assertFalse(p2["include_untracked"])
+        self.assertEqual(p2["prompt"], "push with -u origin main")
+
+        cfg_on = {**self.base_cfg(), "include_untracked": True}
+        p3 = idgit.parse_cli_args(["commit", "changes", "--no-untracked"], cfg_on)
+        self.assertFalse(p3["include_untracked"])
+
+    def test_collect_git_context_untracked_ignore_vs_include(self) -> None:
         import subprocess
 
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -95,12 +116,20 @@ class IdgitTests(unittest.TestCase):
             old_cwd = os.getcwd()
             try:
                 os.chdir(tmpdir)
-                ctx = idgit.collect_git_context()
+                ctx_ignored = idgit.collect_git_context(include_untracked=False)
+                ctx_included = idgit.collect_git_context(include_untracked=True)
             finally:
                 os.chdir(old_cwd)
-            self.assertIn("Inside Git repository: true", ctx)
-            self.assertIn("hello from notes", ctx)
-            self.assertNotIn("xyz987", ctx)
+
+            # Default (ignore): untracked filenames & contents are omitted
+            self.assertNotIn("notes.txt", ctx_ignored)
+            self.assertNotIn("hello from notes", ctx_ignored)
+            self.assertIn("2 ignored", ctx_ignored)
+
+            # Enabled (include): normal untracked files included, sensitive files still skipped in preview
+            self.assertIn("notes.txt", ctx_included)
+            self.assertIn("hello from notes", ctx_included)
+            self.assertNotIn("xyz987", ctx_included)
 
     def test_rejects_non_git_input_with_exact_message(self) -> None:
         import io
