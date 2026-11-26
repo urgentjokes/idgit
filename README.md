@@ -2,16 +2,17 @@
 
 **idgit** translates plain-English instructions into accurate, idiomatic `git` commands using Gemini AI — aware of your current branch, remotes, staged/unstaged diffs, and recent commit style. For example, if you enter
 
-$ idgit stage all changed files, commit them, and push to origin. Commit message: "Initial commit"
+`$ idgit stage all changed files, commit them, and push to origin. Commit message: "Initial commit"`
 
 The script returns:
 
-Proposed git commands:
+````Proposed git commands:
   1. git add -a
   2. git commit -m "Initial commit"
   3. git push origin main
 
-Run these commands? [Y/n/c/e/?] 
+Run these commands? [Y/n/c/e/?]
+````
 
 ## Quick Start
 
