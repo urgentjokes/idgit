@@ -403,6 +403,20 @@ def collect_git_context() -> str:
     return "\n\n".join(sections)
 
 
+def _extract_json_object(raw_text: str) -> dict[str, Any]:
+    cleaned = raw_text.strip()
+    if cleaned.startswith("```"):
+        cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
+        cleaned = re.sub(r"\s*```$", "", cleaned)
+    try:
+        return json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{.*\}", cleaned, flags=re.S)
+        if match:
+            return json.loads(match.group(0))
+        raise
+
+
 def call_gemini(
     prompt: str,
     git_context: str | None,
@@ -410,7 +424,7 @@ def call_gemini(
     model: str,
     api_base: str = DEFAULT_API_BASE,
 ) -> dict[str, Any]:
-    """Call Gemini generateContent REST endpoint with structured JSON output."""
+    """Call Gemini generateContent REST endpoint with automatic model-capability fallbacks."""
     model_id = model[len("models/") :] if model.startswith("models/") else model
     url = f"{api_base.rstrip('/')}/models/{model_id}:generateContent"
 
@@ -418,23 +432,49 @@ def call_gemini(
     if git_context:
         user_text = f"Git Repository Context:\n{git_context}\n\n{user_text}"
 
-    def _make_payload(include_thinking_budget: bool) -> bytes:
-        gen_cfg: dict[str, Any] = {
-            "responseMimeType": "application/json",
-            "responseSchema": RESPONSE_SCHEMA,
-            "temperature": 0.1,
-        }
-        if include_thinking_budget:
-            gen_cfg["thinkingConfig"] = {"thinkingBudget": 0}
+    # Build ordered candidate payloads from fastest/strictest to broadest compatibility:
+    # 1. Structured schema + LOW thinking level (fast path for Gemini 3.x models)
+    # 2. Structured schema without thinkingConfig (works on Gemini 3.x, 4.x, flash-lite, etc.)
+    # 3. Inline prompt instructions without systemInstruction/responseSchema (works on Gemma models)
+    payload_modes: list[str] = []
+    if "gemma" not in model_id.lower():
+        if model_id.startswith("gemini-3"):
+            payload_modes.append("schema_low_thinking")
+        payload_modes.append("schema_default")
+    payload_modes.append("inline_json")
+
+    def _build_payload(mode_name: str) -> bytes:
+        if mode_name in ("schema_low_thinking", "schema_default"):
+            gen_cfg: dict[str, Any] = {
+                "responseMimeType": "application/json",
+                "responseSchema": RESPONSE_SCHEMA,
+                "temperature": 0.1,
+            }
+            if mode_name == "schema_low_thinking":
+                gen_cfg["thinkingConfig"] = {"thinkingLevel": "LOW"}
+            body: dict[str, Any] = {
+                "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
+                "contents": [{"role": "user", "parts": [{"text": user_text}]}],
+                "generationConfig": gen_cfg,
+            }
+            return json.dumps(body).encode("utf-8")
+
+        inline_prompt = (
+            f"{SYSTEM_INSTRUCTION}\n"
+            "Respond ONLY with a valid JSON object matching this exact structure (no markdown fences):\n"
+            '{"can_address_with_git": true, "commands": ["git ..."], '
+            '"explanation": "...", "destructive": false, "warning": ""}\n\n'
+            f"{user_text}"
+        )
         body = {
-            "systemInstruction": {"parts": [{"text": SYSTEM_INSTRUCTION}]},
-            "contents": [{"role": "user", "parts": [{"text": user_text}]}],
-            "generationConfig": gen_cfg,
+            "contents": [{"role": "user", "parts": [{"text": inline_prompt}]}],
+            "generationConfig": {"temperature": 0.1},
         }
         return json.dumps(body).encode("utf-8")
 
-    for attempt_without_thinking in (False, True):
-        payload = _make_payload(include_thinking_budget=not attempt_without_thinking)
+    data: dict[str, Any] | None = None
+    for idx, mode_name in enumerate(payload_modes):
+        payload = _build_payload(mode_name)
         req = urllib.request.Request(
             url,
             data=payload,
@@ -451,7 +491,7 @@ def call_gemini(
                 break
         except urllib.error.HTTPError as exc:
             err_body = exc.read().decode("utf-8", errors="replace")
-            if exc.code == 400 and not attempt_without_thinking and "thinking" in err_body.lower():
+            if exc.code == 400 and idx + 1 < len(payload_modes):
                 continue
             try:
                 err_json = json.loads(err_body)
@@ -461,7 +501,8 @@ def call_gemini(
             raise RuntimeError(f"Gemini API error (HTTP {exc.code}): {msg}") from exc
         except urllib.error.URLError as exc:
             raise RuntimeError(f"Network error contacting Gemini API: {exc.reason}") from exc
-    else:
+
+    if data is None:
         raise RuntimeError("Failed to generate response from Gemini API.")
 
     candidates = data.get("candidates") or []
@@ -474,7 +515,7 @@ def call_gemini(
         raise RuntimeError("Gemini returned an empty response.")
 
     try:
-        parsed = json.loads(text_parts[-1])
+        parsed = _extract_json_object(text_parts[-1])
     except json.JSONDecodeError as exc:
         raise RuntimeError(f"Failed to parse JSON from Gemini response: {text_parts[-1][:300]}") from exc
 
@@ -522,7 +563,7 @@ def copy_to_clipboard(commands: list[str]) -> bool:
 
 
 def edit_commands_interactively(commands: list[str]) -> list[str]:
-    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "nano"
+    editor = os.environ.get("VISUAL") or os.environ.get("EDITOR") or "vim"
     with tempfile.NamedTemporaryFile("w+", suffix=".sh", delete=False, encoding="utf-8") as tmp:
         tmp_path = Path(tmp.name)
         tmp.write("# Edit git commands below (one per line). Lines starting with # are ignored.\n")
@@ -580,6 +621,7 @@ def print_help(config: dict[str, Any]) -> None:
 {s.bold}Usage:{s.reset}
   idgit [options] <plain English description>
   idgit config [show | mode <confirm|print|execute> | context <on|off> | model <name> | api-key <key>]
+  idgit models [--all]
 
 {s.bold}Examples:{s.reset}
   idgit commit all changes, and push to the remote repo.
@@ -597,6 +639,7 @@ def print_help(config: dict[str, Any]) -> None:
   --context            Include current git repo status/diff/branches (default: {'on' if config['include_context'] else 'off'})
   --no-context         Translate prompt without reading current git repo state
   --model <name>       Override Gemini model (current: {config['model']})
+  --models             List available Gemini models
   --config             Show current configuration
   -v, --version        Show version
   -h, --help           Show this help message"""
@@ -658,6 +701,50 @@ def handle_config_command(args: list[str]) -> int:
 
     print(f"Unknown config key `{key}`. Valid keys: mode, context, model, api-key", file=sys.stderr)
     return 2
+
+
+NON_TEXT_MODEL_RE = re.compile(
+    r"(-tts|-image|banana|lyria|transcribe|robotics|computer-use|deep-research|gemini-2\.5)",
+    re.I,
+)
+
+
+def handle_models_command(args: list[str], config: dict[str, Any]) -> int:
+    s = Style(sys.stdout)
+    api_key = config["api_key"]
+    if not api_key:
+        print("Error: No Gemini API key configured.", file=sys.stderr)
+        return 1
+
+    show_all = "--all" in args or "-a" in args
+    url = f"{config['api_base'].rstrip('/')}/models"
+    req = urllib.request.Request(url, headers={"x-goog-api-key": api_key}, method="GET")
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            payload = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        print(f"Error fetching models (HTTP {exc.code}).", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as exc:
+        print(f"Network error fetching models: {exc.reason}", file=sys.stderr)
+        return 1
+
+    all_models = [
+        m["name"][len("models/") :] if m["name"].startswith("models/") else m["name"]
+        for m in payload.get("models", [])
+        if "generateContent" in m.get("supportedGenerationMethods", [])
+    ]
+    shown = all_models if show_all else [m for m in all_models if not NON_TEXT_MODEL_RE.search(m)]
+    current = config["model"]
+    current_id = current[len("models/") :] if current.startswith("models/") else current
+
+    print(f"{s.bold}Available models{' (all)' if show_all else ' (text/code)'}:{s.reset}")
+    for m in shown:
+        marker = f" {s.green}(active){s.reset}" if m == current_id else ""
+        print(f"  {s.cyan if m == current_id else ''}{m}{s.reset}{marker}")
+    if not show_all and len(all_models) > len(shown):
+        print(f"\n{s.dim}({len(all_models) - len(shown)} specialized/legacy models hidden; run `idgit models --all` to view all){s.reset}")
+    return 0
 
 
 def parse_cli_args(argv: list[str], base_config: dict[str, Any]) -> dict[str, Any]:
@@ -733,6 +820,8 @@ def parse_cli_args(argv: list[str], base_config: dict[str, Any]) -> dict[str, An
                 return {"action": "config", "config_args": argv[i + 1 :]}
             if arg == "config":
                 return {"action": "config", "config_args": argv[i + 1 :]}
+            if arg == "--models" or (arg == "models" and all(a in ("--all", "-a") for a in argv[i + 1 :])):
+                return {"action": "models", "models_args": argv[i + 1 :]}
             if arg == "-c":
                 mode = "confirm"
                 i += 1
@@ -786,6 +875,8 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if action == "config":
         return handle_config_command(parsed["config_args"])
+    if action == "models":
+        return handle_models_command(parsed["models_args"], config)
 
     prompt = parsed["prompt"]
     if not prompt:

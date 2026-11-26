@@ -57,6 +57,18 @@ idgit config model gemini-3.8-flash
 idgit config api-key YOUR_GEMINI_API_KEY
 ```
 
+### Models
+
+Run `idgit models` to list compatible text/code models (or `idgit models --all` to include audio/image/legacy models):
+
+```bash
+idgit models
+idgit models --all
+
+# Override the model for a single command
+idgit --model gemini-3.5-flash-lite show the last commit
+```
+
 Configuration precedence (highest to lowest):
 1. Command-line flags (`-c`, `-p`, `-y`, `--no-context`, `--model`, `--api-key`)
 2. Environment variables (`IDGIT_API_KEY` / `GEMINI_API_KEY`, `IDGIT_MODE`, `IDGIT_CONTEXT`, `IDGIT_MODEL`)

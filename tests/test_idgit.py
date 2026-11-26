@@ -150,6 +150,54 @@ class IdgitTests(unittest.TestCase):
         self.assertEqual(stdout_buf.getvalue(), "")
         self.assertEqual(stderr_buf.getvalue(), "Cannot be addressed with Git commands.\n")
 
+    def test_call_gemini_falls_back_on_generic_400(self) -> None:
+        import io
+        import json
+        import urllib.error
+
+        err_400 = urllib.error.HTTPError(
+            url="https://example.com",
+            code=400,
+            msg="Bad Request",
+            hdrs=None,  # type: ignore[arg-type]
+            fp=io.BytesIO(b'{"error": {"code": 400, "message": "Request contains an invalid argument."}}'),
+        )
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value.read.return_value = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {
+                                    "text": json.dumps(
+                                        {
+                                            "can_address_with_git": True,
+                                            "commands": ["git log -1"],
+                                            "explanation": "Show last commit.",
+                                            "destructive": False,
+                                            "warning": "",
+                                        }
+                                    )
+                                }
+                            ]
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+
+        with mock.patch("urllib.request.urlopen", side_effect=[err_400, ok_resp]) as mocked_open:
+            plan = idgit.call_gemini("show the last commit", None, "AQ.key", "gemini-3.5-flash-lite")
+            self.assertEqual(mocked_open.call_count, 2)
+            self.assertEqual(plan["commands"], ["git log -1"])
+
+    def test_models_subcommand_vs_english_sentence(self) -> None:
+        self.assertEqual(idgit.parse_cli_args(["models"], self.base_cfg())["action"], "models")
+        self.assertEqual(idgit.parse_cli_args(["models", "--all"], self.base_cfg())["action"], "models")
+        gen = idgit.parse_cli_args(["models", "folder", "should", "be", "staged"], self.base_cfg())
+        self.assertEqual(gen["action"], "generate")
+
 
 if __name__ == "__main__":
     unittest.main()
